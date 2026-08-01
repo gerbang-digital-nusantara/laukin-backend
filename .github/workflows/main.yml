@@ -54,15 +54,17 @@ jobs:
             mkdir -p "${{ env.DEPLOY_PATH }}"
             cd "${{ env.DEPLOY_PATH }}"
 
-            if [ -n "${{ secrets.ENV_FILE }}" ]; then
-              cat > .env <<'ENVEOF'
-            ${{ secrets.ENV_FILE }}
-            ENVEOF
-              echo "File .env ditulis dari secret ENV_FILE."
-            elif [ ! -f .env ]; then
-              cp .env.example .env
-              echo "File .env belum ada, dibuat dari .env.example. Isi DATABASE_URL, JWT_SECRET, dan CORS_ORIGINS di VPS."
-            fi
+                     if [ -f .env ]; then
+                       echo ".env sudah ada di VPS — dipertahankan."
+                     elif [ -n "${{ secrets.ENV_FILE }}" ]; then
+                       cat > .env <<'ENVEOF'
+                     ${{ secrets.ENV_FILE }}
+                     ENVEOF
+                       echo ".env dibuat dari secret ENV_FILE."
+                     else
+                       cp .env.example .env
+                     fi
+
 
             echo "${{ secrets.PACKAGE_TOKEN }}" | docker login ghcr.io -u "${{ secrets.PACKAGE_USERNAME }}" --password-stdin
             docker compose pull
