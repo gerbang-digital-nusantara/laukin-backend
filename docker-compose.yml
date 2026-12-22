@@ -3,7 +3,7 @@ services:
     image: ghcr.io/gerbang-digital-nusantara/laukin-backend:latest
     container_name: laukin-backend-container
     ports:
-      - "${APP_PORT:-3085}:4000"
+      - "127.0.0.1:${APP_PORT:-3085}:4000"
     env_file:
       - .env
     environment:
