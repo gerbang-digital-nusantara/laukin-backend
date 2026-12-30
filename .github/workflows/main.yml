@@ -1,9 +1,17 @@
 name: Deploy LaukIn Backend
 
+# Auto-deploy backend ke VPS TANPA ghcr (Plan C): kirim source repo ini ke VPS,
+# build image DI VPS, lalu "docker compose up --pull never" + migrasi DB.
+# Dipilih karena package ghcr "laukin-backend" orphan (tak bisa di-push). Cara
+# ini mengotomatiskan redeploy-vps.sh yang sudah terbukti.
+#
+# .env & data/ di VPS TIDAK PERNAH disentuh (DATABASE_URL -> Postgres VPS lewat
+# hub-network). Secret yang perlu di repo ini: VPS_IP, VPS_USER, VPS_PASSWORD.
+#
+# Pemicu: push ke main, atau manual (workflow_dispatch).
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -11,63 +19,58 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Tag image dibangun DI VPS; harus sama dengan "image:" di docker-compose.yml.
+  # Tidak di-push ke ghcr (cuma tag lokal + --pull never).
   IMAGE_NAME: ghcr.io/gerbang-digital-nusantara/laukin-backend:latest
   DEPLOY_PATH: /home/app/laukin-backend
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ secrets.PACKAGE_USERNAME }}
-          password: ${{ secrets.PACKAGE_TOKEN }}
-
-      - name: Build and Push Image
+      - name: Paket source
         run: |
-          docker build -t "$IMAGE_NAME" .
-          docker push "$IMAGE_NAME"
+          tar czf /tmp/laukin-backend-src.tar.gz \
+            --exclude=./.git \
+            --exclude=./node_modules \
+            --exclude=./dist \
+            --exclude=./build \
+            --exclude=./.github \
+            .
+          mv /tmp/laukin-backend-src.tar.gz ./laukin-backend-src.tar.gz
 
-      - name: Copy deploy files to VPS
+      - name: Kirim source ke VPS
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.VPS_IP }}
           username: ${{ secrets.VPS_USER }}
           password: ${{ secrets.VPS_PASSWORD }}
-          source: "docker-compose.yml,.env.example"
+          source: laukin-backend-src.tar.gz
           target: ${{ env.DEPLOY_PATH }}/
 
-      - name: Deploy to VPS
-        uses: appleboy/ssh-action@v0.1.10
+      - name: Build di VPS & deploy
+        uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.VPS_IP }}
           username: ${{ secrets.VPS_USER }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
             set -e
-            mkdir -p "${{ env.DEPLOY_PATH }}"
             cd "${{ env.DEPLOY_PATH }}"
-
-                     if [ -f .env ]; then
-                       echo ".env sudah ada di VPS — dipertahankan."
-                     elif [ -n "${{ secrets.ENV_FILE }}" ]; then
-                       cat > .env <<'ENVEOF'
-                     ${{ secrets.ENV_FILE }}
-                     ENVEOF
-                       echo ".env dibuat dari secret ENV_FILE."
-                     else
-                       cp .env.example .env
-                     fi
-
-
-            echo "${{ secrets.PACKAGE_TOKEN }}" | docker login ghcr.io -u "${{ secrets.PACKAGE_USERNAME }}" --password-stdin
-            docker compose pull
-            docker compose up -d --remove-orphans
+            # .env VPS = sumber kebenaran. WAJIB ada; tidak pernah ditimpa.
+            [ -f .env ] || { echo "FATAL: .env tidak ada di VPS ($PWD)"; exit 1; }
+            rm -rf build && mkdir build
+            tar xzf laukin-backend-src.tar.gz -C build
+            # Pakai compose dari source (hub-network, port, healthcheck); .env &
+            # ./data di VPS tetap apa adanya.
+            cp build/docker-compose.yml ./docker-compose.yml
+            docker build -t "${{ env.IMAGE_NAME }}" build
+            docker compose up -d --force-recreate --pull never
+            sleep 3
+            docker compose exec -T laukin-backend node dist/migrate.js
             docker image prune -f
             docker compose ps
+            rm -f laukin-backend-src.tar.gz

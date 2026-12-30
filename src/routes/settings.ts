@@ -83,6 +83,42 @@ router.delete(
   })
 );
 
+// QR EFEKTIF untuk satu kang lauk: pakai QR khusus miliknya bila ada, kalau tidak
+// jatuh ke QR global. Publik supaya pembeli (user-app) bisa menampilkannya saat
+// bayar. `custom` = apakah kang lauk ini punya QR sendiri (dipakai UI admin).
+router.get(
+  "/qr/:penjualId",
+  asyncHandler(async (req, res) => {
+    const key = `qr_pembayaran_${Number(req.params.penjualId)}`;
+    const result = await pool.query("SELECT key, value FROM settings WHERE key IN ($1, 'qr_pembayaran')", [key]);
+    const own = result.rows.find((r) => r.key === key)?.value ?? null;
+    const global = result.rows.find((r) => r.key === "qr_pembayaran")?.value ?? null;
+    res.json({ qr: own ?? global, custom: own != null });
+  })
+);
+
+router.put(
+  "/qr/:penjualId",
+  requireAuth("admin"),
+  asyncHandler(async (req, res) => {
+    const { qr } = req.body;
+    if (typeof qr !== "string" || !qr.startsWith("data:image/") || qr.length > 4_000_000) {
+      return res.status(400).json({ error: "Gambar QR tidak valid (harus gambar, maksimal ~3MB)" });
+    }
+    await upsertSetting(`qr_pembayaran_${Number(req.params.penjualId)}`, qr);
+    res.json({ ok: true });
+  })
+);
+
+router.delete(
+  "/qr/:penjualId",
+  requireAuth("admin"),
+  asyncHandler(async (req, res) => {
+    await pool.query("DELETE FROM settings WHERE key = $1", [`qr_pembayaran_${Number(req.params.penjualId)}`]);
+    res.json({ ok: true });
+  })
+);
+
 // Batas "stok menipis" untuk alert di halaman Cek Stok Otomatis.
 router.put(
   "/stok-threshold",

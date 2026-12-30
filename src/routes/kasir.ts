@@ -3,6 +3,7 @@ import { pool } from "../db";
 import { requireAuth, AuthedRequest } from "../auth";
 import { asyncHandler } from "../asyncHandler";
 import { broadcastStok, emitTransaksi } from "../realtime";
+import { sesuaikanSetelahBatal } from "../loyalti";
 
 const router = Router();
 
@@ -25,9 +26,42 @@ router.post(
       return res.status(400).json({ error: "Minimal satu barang dengan stok_id dan jumlah (bulat positif) wajib diisi" });
     }
 
+    // Opsional: aplikasi versi lama tidak mengirimnya.
+    const kunci =
+      typeof req.body.kunci === "string" && req.body.kunci.length > 0 && req.body.kunci.length <= 64
+        ? req.body.kunci
+        : null;
+
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
+      if (kunci) {
+        // Antrekan kiriman berkunci sama (percobaan pertama bisa saja MASIH
+        // diproses saat yang kedua tiba), lalu cek apakah sudah pernah tercatat.
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`kasir:${req.user!.id}:${kunci}`]);
+        const lama = await client.query(
+          `SELECT t.*, s.nama_barang FROM transaksi_kasir t JOIN stok s ON s.id = t.stok_id
+           WHERE t.penjual_id = $1 AND t.kunci = $2 AND t.waktu > now() - interval '1 day'
+           ORDER BY t.id`,
+          [req.user!.id, kunci]
+        );
+        if (lama.rowCount) {
+          const stokLama = await client.query("SELECT * FROM stok WHERE id = ANY($1::int[])", [
+            lama.rows.map((t) => t.stok_id),
+          ]);
+          await client.query("COMMIT");
+          return res.json({ transaksi: lama.rows, stok: stokLama.rows, ulang: true });
+        }
+      }
+      // Posisi terakhir kang lauk saat menekan transaksi → distempel ke tiap baris
+      // supaya admin bisa melihat di titik mana saja penjualan terjadi (rute yang
+      // "ada pembelian"). NULL kalau tracking belum pernah mengirim lokasi.
+      const locRes = await client.query(
+        "SELECT current_lat, current_lng FROM penjual_profile WHERE user_id = $1",
+        [req.user!.id]
+      );
+      const curLat = locRes.rows[0]?.current_lat ?? null;
+      const curLng = locRes.rows[0]?.current_lng ?? null;
       const transaksiList = [];
       const stokList = [];
       for (const item of items) {
@@ -47,8 +81,8 @@ router.post(
         // Harga selalu diambil dari data stok yang dikirim admin, bukan dari input
         // klien, supaya kasir tidak bisa mengubah harga jual barang.
         const transaksi = await client.query(
-          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga) VALUES ($1, $2, $3, $4) RETURNING *",
-          [req.user!.id, item.stok_id, item.jumlah, stok.harga]
+          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, kunci) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+          [req.user!.id, item.stok_id, item.jumlah, stok.harga, curLat, curLng, kunci]
         );
         const updatedStok = await client.query(
           `UPDATE stok SET stok_terjual = stok_terjual + $1, stok_akhir = stok_akhir - $1
@@ -111,6 +145,7 @@ router.delete(
         [trx.jumlah, trx.stok_id]
       );
       await client.query("DELETE FROM transaksi_kasir WHERE id = $1", [trx.id]);
+      if (trx.kunci) await sesuaikanSetelahBatal(client, trx.kunci);
       await client.query("COMMIT");
       broadcastStok(trx.penjual_id);
       res.json({ ok: true });
@@ -225,6 +260,38 @@ router.get(
 
 // SO boleh diisi penjual (untuk stoknya sendiri) maupun admin — sesuai alur
 // akhir hari: penjual menghitung fisik, sistem menyimpan selisihnya.
+// Angka bulat >= 0, atau 0 bila bukan. Dipakai untuk penambahan/pengurangan SO.
+function intTakNegatif(v: unknown): number {
+  return Number.isInteger(v) && (v as number) >= 0 ? (v as number) : 0;
+}
+
+// Simpan satu baris SO (upsert per stok). Satu barang = satu baris SO terkini.
+// Selisih = fisik - seharusnya, dengan seharusnya = sisa sistem (stok_akhir) +
+// penambahan - pengurangan (perubahan fisik yang belum tercatat sistem).
+async function simpanSo(
+  q: { query: (text: string, values: any[]) => Promise<{ rows: any[] }> },
+  stok: { id: number; stok_akhir: number },
+  fisik: number,
+  penambahan: number,
+  pengurangan: number,
+  sumber: string | null,
+  catatan: string | null
+) {
+  const seharusnya = stok.stok_akhir + penambahan - pengurangan;
+  const selisih = fisik - seharusnya;
+  const result = await q.query(
+    `INSERT INTO stock_opname (stok_id, stok_fisik, selisih, catatan, penambahan, pengurangan, sumber)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (stok_id) DO UPDATE SET
+       stok_fisik = EXCLUDED.stok_fisik, selisih = EXCLUDED.selisih, catatan = EXCLUDED.catatan,
+       penambahan = EXCLUDED.penambahan, pengurangan = EXCLUDED.pengurangan, sumber = EXCLUDED.sumber,
+       created_at = now()
+     RETURNING *`,
+    [stok.id, fisik, selisih, catatan, penambahan, pengurangan, sumber]
+  );
+  return result.rows[0];
+}
+
 router.post(
   "/so",
   requireAuth("admin", "penjual"),
@@ -239,12 +306,81 @@ router.post(
     if (req.user!.role === "penjual" && stok.penjual_id !== req.user!.id) {
       return res.status(403).json({ error: "Bukan stok Anda" });
     }
-    const selisih = stok_fisik - stok.stok_akhir;
-    const result = await pool.query(
-      "INSERT INTO stock_opname (stok_id, stok_fisik, selisih, catatan) VALUES ($1, $2, $3, $4) RETURNING *",
-      [stok_id, stok_fisik, selisih, catatan ?? null]
+    const sumber =
+      typeof req.body.sumber === "string" && req.body.sumber.trim() ? req.body.sumber.trim().slice(0, 120) : null;
+    const row = await simpanSo(
+      pool,
+      stok,
+      stok_fisik,
+      intTakNegatif(req.body.penambahan),
+      intTakNegatif(req.body.pengurangan),
+      sumber,
+      catatan ?? null
     );
-    res.status(201).json({ ...result.rows[0], nama_barang: stok.nama_barang });
+    res.status(201).json({ ...row, nama_barang: stok.nama_barang });
+  })
+);
+
+// Tabel Stok Opname (spreadsheet) untuk satu kang lauk + tanggal: baris stok hari
+// itu + SO terkini (kalau ada). Kolom sistem dipakai apa adanya oleh UI.
+router.get(
+  "/so/sheet",
+  requireAuth("admin", "penjual"),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const { penjualId, tanggal } = req.query;
+    const targetPenjual = req.user!.role === "admin" ? penjualId : req.user!.id;
+    if (!targetPenjual) return res.status(400).json({ error: "penjualId wajib diisi" });
+    const values: any[] = [targetPenjual];
+    let tglCond = "s.tanggal = CURRENT_DATE";
+    if (tanggal && tanggal !== "today") {
+      values.push(tanggal);
+      tglCond = `s.tanggal = $${values.length}`;
+    }
+    const result = await pool.query(
+      `SELECT s.id AS stok_id, s.nama_barang, s.stok_awal, s.stok_terjual, s.stok_hadiah,
+              s.stok_akhir, s.harga,
+              so.stok_fisik, so.penambahan, so.pengurangan, so.sumber, so.catatan, so.selisih
+       FROM stok s
+       LEFT JOIN stock_opname so ON so.stok_id = s.id
+       WHERE s.penjual_id = $1 AND ${tglCond}
+       ORDER BY s.nama_barang ASC`,
+      values
+    );
+    res.json(result.rows);
+  })
+);
+
+// Simpan seluruh tabel SO sekaligus (admin). Tiap baris di-upsert per stok.
+router.post(
+  "/so/sheet",
+  requireAuth("admin"),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const baris = req.body?.baris;
+    if (!Array.isArray(baris) || baris.length === 0) {
+      return res.status(400).json({ error: "baris wajib diisi" });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const b of baris) {
+        const stokId = Number(b?.stok_id);
+        if (!Number.isInteger(stokId)) continue;
+        const sRes = await client.query("SELECT id, stok_akhir FROM stok WHERE id = $1 FOR UPDATE", [stokId]);
+        const stok = sRes.rows[0];
+        if (!stok) continue;
+        const fisik = Number.isInteger(b.stok_fisik) && b.stok_fisik >= 0 ? b.stok_fisik : stok.stok_akhir;
+        const sumber = typeof b.sumber === "string" && b.sumber.trim() ? b.sumber.trim().slice(0, 120) : null;
+        const catatan = typeof b.catatan === "string" && b.catatan.trim() ? b.catatan.trim() : null;
+        await simpanSo(client, stok, fisik, intTakNegatif(b.penambahan), intTakNegatif(b.pengurangan), sumber, catatan);
+      }
+      await client.query("COMMIT");
+      res.json({ ok: true });
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   })
 );
 
@@ -267,6 +403,79 @@ router.get(
       values
     );
     res.json(result.rows);
+  })
+);
+
+// Admin: PINDAH OMZET/PENJUALAN — pindahkan satu transaksi dari kang lauk asal
+// ke kang lauk lain (omzet & jumlah transaksi ikut pindah). Stok tidak diubah
+// (gunakan Pindah/Atur Stok bila stoknya juga perlu disesuaikan).
+router.post(
+  "/pindah-omzet",
+  requireAuth("admin"),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const { transaksi_id, ke_penjual_id, jumlah, tanggal } = req.body;
+    if (!transaksi_id || !ke_penjual_id) {
+      return res.status(400).json({ error: "transaksi_id & ke_penjual_id wajib diisi" });
+    }
+    // Tanggal target (opsional): kalau diisi, penjualan dicatat pada tanggal itu
+    // untuk kang lauk tujuan (jam tetap). Kalau kosong, pakai tanggal asli.
+    const tgl = tanggal ? String(tanggal) : null;
+    const t = await pool.query(
+      "SELECT t.*, s.nama_barang FROM transaksi_kasir t JOIN stok s ON s.id = t.stok_id WHERE t.id = $1",
+      [transaksi_id]
+    );
+    const trx = t.rows[0];
+    if (!trx) return res.status(404).json({ error: "Transaksi tidak ditemukan" });
+    if (Number(trx.penjual_id) === Number(ke_penjual_id)) {
+      return res.status(400).json({ error: "Kang lauk tujuan sama dengan asal" });
+    }
+    // Boleh pindah sebagian (mis. dari ×2 hanya 1). Default = seluruhnya.
+    const moveQty = Number.isInteger(jumlah) && jumlah > 0 ? Math.min(jumlah, trx.jumlah) : trx.jumlah;
+    const dari = trx.penjual_id;
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      let refId: number;
+      if (moveQty >= trx.jumlah) {
+        // Pindah seluruh transaksi (opsional geser tanggalnya).
+        await client.query(
+          `UPDATE transaksi_kasir
+             SET penjual_id = $1,
+                 waktu = CASE WHEN $2::date IS NULL THEN waktu ELSE ($2::date + waktu::time) END
+           WHERE id = $3`,
+          [ke_penjual_id, tgl, transaksi_id]
+        );
+        refId = trx.id;
+      } else {
+        // Split: sisa tetap di asal, bagian yang dipindah jadi baris baru milik tujuan.
+        await client.query("UPDATE transaksi_kasir SET jumlah = jumlah - $1 WHERE id = $2", [moveQty, transaksi_id]);
+        // Bawa serta lokasi transaksi asal supaya bagian yang dipindah tetap muncul
+        // sebagai titik penjualan di peta rute kang lauk tujuan (konsisten dengan
+        // cabang pindah-penuh yang mempertahankan lat/lng). `kunci` ikut dibawa agar
+        // stempel pembelinya tetap dihitung dari seluruh belanja.
+        const ins = await client.query(
+          `INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, waktu, kunci)
+           VALUES ($1, $2, $3, $4, $5, $6,
+             CASE WHEN $7::date IS NULL THEN $8::timestamptz ELSE ($7::date + $8::timestamptz::time) END, $9)
+           RETURNING id`,
+          [ke_penjual_id, trx.stok_id, moveQty, trx.harga, trx.lat ?? null, trx.lng ?? null, tgl, trx.waktu, trx.kunci]
+        );
+        refId = ins.rows[0].id;
+      }
+      await client.query(
+        `INSERT INTO transfer_log (tipe, dari_penjual_id, ke_penjual_id, keterangan, jumlah, nilai, admin_id, ref_id, ref_tanggal)
+         VALUES ('omzet', $1, $2, $3, $4, $5, $6, $7, COALESCE($8::date, $9::timestamptz::date))`,
+        [dari, ke_penjual_id, `${trx.nama_barang} ×${moveQty}`, moveQty, moveQty * Number(trx.harga), req.user!.id, refId, tgl, trx.waktu]
+      );
+      await client.query("COMMIT");
+      res.json({ ok: true });
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   })
 );
 

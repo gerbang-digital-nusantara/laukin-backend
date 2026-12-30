@@ -5,8 +5,8 @@ import dotenv from "dotenv";
 import { Server } from "socket.io";
 import { pool } from "./db";
 import { verifyToken } from "./auth";
-import { recordLocation } from "./locationStore";
-import { setIo } from "./realtime";
+import { recordLocation, closeDwell } from "./locationStore";
+import { emitPenjualOffline, emitPenjualUpdate, kenaliSocket, setIo } from "./realtime";
 
 import authRoutes from "./routes/auth";
 import stokRoutes from "./routes/stok";
@@ -15,6 +15,8 @@ import ruteRoutes from "./routes/rute";
 import trackingRoutes from "./routes/tracking";
 import penjualRoutes from "./routes/penjual";
 import settingsRoutes from "./routes/settings";
+import bookingRoutes from "./routes/booking";
+import loyaltiRoutes from "./routes/loyalti";
 
 dotenv.config();
 
@@ -45,6 +47,8 @@ app.use("/rute", ruteRoutes);
 app.use("/tracking", trackingRoutes);
 app.use("/penjual", penjualRoutes);
 app.use("/settings", settingsRoutes);
+app.use("/booking", bookingRoutes);
+app.use("/loyalti", loyaltiRoutes);
 
 app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err);
@@ -60,6 +64,7 @@ const io = new Server(server, {
 setIo(io);
 
 io.on("connection", (socket) => {
+  kenaliSocket(socket);
   let trackedUserId: number | null = null;
 
   // Error database di dalam handler socket tidak boleh menjatuhkan proses —
@@ -71,7 +76,7 @@ io.on("connection", (socket) => {
       if (typeof payload.lat !== "number" || typeof payload.lng !== "number") return;
       trackedUserId = user.id;
       await recordLocation(user.id, payload.lat, payload.lng);
-      io.emit("penjual:update", { id: user.id, name: user.name, lat: payload.lat, lng: payload.lng });
+      emitPenjualUpdate({ id: user.id, name: user.name, lat: payload.lat, lng: payload.lng });
     } catch (err) {
       console.error("penjual:lokasi error:", err);
     }
@@ -84,7 +89,8 @@ io.on("connection", (socket) => {
       await pool.query("UPDATE penjual_profile SET status = 'offline', last_seen = now() WHERE user_id = $1", [
         user.id,
       ]);
-      io.emit("penjual:offline", { id: user.id });
+      await closeDwell(user.id).catch(() => {});
+      emitPenjualOffline(user.id);
     } catch (err) {
       console.error("penjual:offline error:", err);
     }

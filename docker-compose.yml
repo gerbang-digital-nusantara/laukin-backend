@@ -10,9 +10,19 @@ services:
       NODE_ENV: production
       PORT: 4000
     restart: unless-stopped
+    # Terhubung ke Postgres bersama (container "database-postgres") lewat jaringan
+    # internal "hub-network", bukan IP publik. DATABASE_URL memakai host
+    # "database-postgres". "default" tetap ada agar koneksi lain tak berubah.
+    networks:
+      - default
+      - hub-network
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+
+networks:
+  hub-network:
+    external: true

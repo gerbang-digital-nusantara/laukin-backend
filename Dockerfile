@@ -1,5 +1,7 @@
 # Laukin backend - production image
-# Express + PostgreSQL (Neon) + Socket.IO. DB di-host terpisah, tidak ada volume asset.
+# Express + PostgreSQL + Socket.IO. DB = PostgreSQL bersama di VPS (database
+# "Laukin-db" pada container "database-postgres", jaringan internal "hub-network"),
+# terhubung lewat DATABASE_URL. Tanpa volume asset.
 FROM node:22-alpine AS build
 
 WORKDIR /app

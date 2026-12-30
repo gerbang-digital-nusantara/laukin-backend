@@ -3,6 +3,12 @@ import { NextFunction, Request, Response } from "express";
 
 const JWT_SECRET = process.env.JWT_SECRET || "change-this-secret";
 
+// Kang lauk memakai aplikasi ini tiap hari dari HP yang sama. Masa berlaku 7 hari
+// membuat mereka terlempar ke layar login kira-kira seminggu sekali — terasa
+// seperti "aplikasi mengeluarkan saya sendiri". 90 hari jauh lebih pas untuk pola
+// pemakaian ini; bisa ditimpa lewat env JWT_EXPIRES_IN bila perlu diperketat.
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "90d";
+
 export interface AuthUser {
   id: number;
   role: "admin" | "penjual";
@@ -14,7 +20,7 @@ export interface AuthedRequest extends Request {
 }
 
 export function signToken(user: AuthUser) {
-  return jwt.sign(user, JWT_SECRET, { expiresIn: "7d" });
+  return jwt.sign(user, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN as jwt.SignOptions["expiresIn"] });
 }
 
 export function requireAuth(...roles: Array<AuthUser["role"]>) {
