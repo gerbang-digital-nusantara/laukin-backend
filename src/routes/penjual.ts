@@ -104,7 +104,7 @@ router.get(
          COALESCE(s.stok_akhir_total, 0)::int AS stok_akhir_total
        FROM users u
        LEFT JOIN (
-         SELECT penjual_id, SUM(jumlah * harga) AS omzet, SUM(jumlah) AS item_terjual
+         SELECT penjual_id, SUM(jumlah * harga - potongan) AS omzet, SUM(jumlah) AS item_terjual
          FROM transaksi_kasir WHERE waktu::date = COALESCE($1::date, CURRENT_DATE) GROUP BY penjual_id
        ) t ON t.penjual_id = u.id
        LEFT JOIN (

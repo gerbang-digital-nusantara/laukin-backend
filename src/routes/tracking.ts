@@ -111,7 +111,7 @@ router.get(
     // keranjang di-INSERT bersamaan → `waktu` sama).
     const salesRes = await pool.query(
       `SELECT t.waktu, t.lat, t.lng,
-              COALESCE(SUM(t.jumlah * t.harga), 0)::numeric AS total,
+              COALESCE(SUM(t.jumlah * t.harga - t.potongan), 0)::numeric AS total,
               COALESCE(SUM(t.jumlah), 0)::int AS qty,
               json_agg(json_build_object('nama_barang', s.nama_barang, 'jumlah', t.jumlah, 'harga', t.harga)
                        ORDER BY s.nama_barang) AS items

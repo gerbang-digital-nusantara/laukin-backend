@@ -38,7 +38,7 @@ router.post(
     );
     if (existing.rowCount) {
       const result = await pool.query(
-        `UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1, harga = $2
+        `UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1, tambah = tambah + $1, harga = $2
          WHERE id = $3 RETURNING *`,
         [stok_awal, harga, existing.rows[0].id]
       );
@@ -47,8 +47,13 @@ router.post(
     }
 
     const result = await pool.query(
-      `INSERT INTO stok (penjual_id, tanggal, nama_barang, stok_awal, stok_terjual, stok_akhir, harga)
-       VALUES ($1, COALESCE($2, CURRENT_DATE), $3, $4, 0, $4, $5) RETURNING *`,
+      // Kategori & satuan ikut barang bernama sama yang terakhir dikirim.
+      `INSERT INTO stok (penjual_id, tanggal, nama_barang, stok_awal, stok_terjual, stok_akhir, harga, kategori, satuan)
+       SELECT $1, COALESCE($2, CURRENT_DATE), $3, $4, 0, $4, $5, l.kategori, COALESCE(l.satuan, 'Pcs')
+       FROM (SELECT 1) x LEFT JOIN LATERAL (
+         SELECT kategori, satuan FROM stok WHERE lower(nama_barang) = lower($3) ORDER BY id DESC LIMIT 1
+       ) l ON true
+       RETURNING *`,
       [penjual_id, tanggal ?? null, namaBersih, stok_awal, harga]
     );
     broadcastStok(Number(penjual_id));
@@ -110,7 +115,7 @@ router.post(
         return res.status(400).json({ error: "Asal & tujuan menunjuk stok yang sama" });
       }
       // Kurangi asal (awal & akhir agar invariant tetap: akhir = awal - terjual - hadiah).
-      await client.query("UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1 WHERE id = $2", [
+      await client.query("UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1, kurang = kurang + $1 WHERE id = $2", [
         jumlah,
         src.id,
       ]);
@@ -118,16 +123,16 @@ router.post(
       // dipertahankan jika sudah ada, agar tidak menimpa harga jual tujuan).
       let dstTanggal: string;
       if (dst) {
-        await client.query("UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1 WHERE id = $2", [
+        await client.query("UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1, tambah = tambah + $1 WHERE id = $2", [
           jumlah,
           dst.id,
         ]);
         dstTanggal = dst.tanggal;
       } else {
         const ins = await client.query(
-          `INSERT INTO stok (penjual_id, tanggal, nama_barang, stok_awal, stok_terjual, stok_akhir, harga)
-           VALUES ($1, COALESCE($2, CURRENT_DATE), $3, $4, 0, $4, $5) RETURNING tanggal`,
-          [ke_penjual_id, tglKe, src.nama_barang, jumlah, src.harga]
+          `INSERT INTO stok (penjual_id, tanggal, nama_barang, stok_awal, stok_terjual, stok_akhir, harga, kategori, satuan, sumber)
+           VALUES ($1, COALESCE($2, CURRENT_DATE), $3, $4, 0, $4, $5, $6, $7, (SELECT name FROM users WHERE id = $8)) RETURNING tanggal`,
+          [ke_penjual_id, tglKe, src.nama_barang, jumlah, src.harga, src.kategori, src.satuan, dari_penjual_id]
         );
         dstTanggal = ins.rows[0].tanggal;
       }
@@ -165,10 +170,12 @@ router.post(
     if (stok.stok_akhir + delta < 0) {
       return res.status(400).json({ error: `Tidak bisa dikurangi, sisa hanya ${stok.stok_akhir}` });
     }
-    await pool.query("UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1 WHERE id = $2", [
-      delta,
-      stok_id,
-    ]);
+    await pool.query(
+      `UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1,
+              tambah = tambah + GREATEST($1::int, 0), kurang = kurang + GREATEST(-$1::int, 0)
+       WHERE id = $2`,
+      [delta, stok_id]
+    );
     await pool.query(
       `INSERT INTO transfer_log (tipe, ke_penjual_id, keterangan, jumlah, nilai, admin_id, ref_id, ref_tanggal)
        VALUES ('adjust', $1, $2, $3, $4, $5, $6, $7)`,
@@ -234,10 +241,12 @@ router.post(
         }
         if (!stok) throw new Error("Stok terkait sudah tidak ada / tak bisa ditemukan");
         if (stok.stok_akhir - log.jumlah < 0) throw new Error("Tidak bisa dibalikkan (sisa stok tidak cukup)");
-        await client.query("UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1 WHERE id = $2", [
-          log.jumlah,
-          stok.id,
-        ]);
+        await client.query(
+          `UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1,
+                  tambah = tambah + GREATEST(-$1::int, 0), kurang = kurang + GREATEST($1::int, 0)
+           WHERE id = $2`,
+          [log.jumlah, stok.id]
+        );
         toBroadcast.add(Number(stok.penjual_id));
       } else if (log.tipe === "stok") {
         // Ambil kembali dari TUJUAN (tanggal tujuan = ref_tanggal_ke; log lama tanpa
@@ -249,7 +258,7 @@ router.post(
         const src = srcRes.rows[0];
         if (!src) throw new Error("Barang di tujuan sudah tidak ada");
         if (src.stok_akhir < log.jumlah) throw new Error("Tidak bisa dibalikkan (stok di tujuan sudah berkurang)");
-        await client.query("UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1 WHERE id = $2", [
+        await client.query("UPDATE stok SET stok_awal = stok_awal - $1, stok_akhir = stok_akhir - $1, kurang = kurang + $1 WHERE id = $2", [
           log.jumlah,
           src.id,
         ]);
@@ -258,7 +267,7 @@ router.post(
           [log.dari_penjual_id, log.ref_tanggal, log.keterangan]
         );
         if (dstRes.rowCount) {
-          await client.query("UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1 WHERE id = $2", [
+          await client.query("UPDATE stok SET stok_awal = stok_awal + $1, stok_akhir = stok_akhir + $1, tambah = tambah + $1 WHERE id = $2", [
             log.jumlah,
             dstRes.rows[0].id,
           ]);

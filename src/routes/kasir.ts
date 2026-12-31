@@ -4,6 +4,9 @@ import { requireAuth, AuthedRequest } from "../auth";
 import { asyncHandler } from "../asyncHandler";
 import { broadcastStok, emitTransaksi } from "../realtime";
 import { sesuaikanSetelahBatal } from "../loyalti";
+import { siteHariIni } from "../site";
+import { GalatNota, bacaNota, bacaUbahanBarang, bagiPotongan, batalkanNotaKosong, notaKosong, potongGratis, totalPotongan } from "../nota";
+import type { Nota } from "../nota";
 
 const router = Router();
 
@@ -31,6 +34,16 @@ router.post(
       typeof req.body.kunci === "string" && req.body.kunci.length > 0 && req.body.kunci.length <= 64
         ? req.body.kunci
         : null;
+
+    let nota: Nota;
+    let ubahan: ReturnType<typeof bacaUbahanBarang>[];
+    try {
+      nota = bacaNota(req.body);
+      ubahan = items.map(bacaUbahanBarang);
+    } catch (err) {
+      if (err instanceof GalatNota) return res.status(400).json({ error: err.message });
+      throw err;
+    }
 
     const client = await pool.connect();
     try {
@@ -62,9 +75,10 @@ router.post(
       );
       const curLat = locRes.rows[0]?.current_lat ?? null;
       const curLng = locRes.rows[0]?.current_lng ?? null;
-      const transaksiList = [];
+      const site = await siteHariIni(client, req.user!.id);
+      const transaksiList: any[] = [];
       const stokList = [];
-      for (const item of items) {
+      for (const [i, item] of items.entries()) {
         const stokResult = await client.query(
           "SELECT * FROM stok WHERE id = $1 AND penjual_id = $2 FOR UPDATE",
           [item.stok_id, req.user!.id]
@@ -80,9 +94,14 @@ router.post(
         }
         // Harga selalu diambil dari data stok yang dikirim admin, bukan dari input
         // klien, supaya kasir tidak bisa mengubah harga jual barang.
+        const u = ubahan[i];
+        const potonganBarang = totalPotongan(u, item.jumlah * Number(stok.harga));
+        if (potonganBarang > item.jumlah * Number(stok.harga)) {
+          throw new GalatNota(`Potongan ${stok.nama_barang} melebihi harganya`);
+        }
         const transaksi = await client.query(
-          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, kunci) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
-          [req.user!.id, item.stok_id, item.jumlah, stok.harga, curLat, curLng, kunci]
+          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, kunci, site, potongan, diskon_barang, catatan_barang) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *",
+          [req.user!.id, item.stok_id, item.jumlah, stok.harga, curLat, curLng, kunci, site, potonganBarang, u.diskonPersen, u.catatan]
         );
         const updatedStok = await client.query(
           `UPDATE stok SET stok_terjual = stok_terjual + $1, stok_akhir = stok_akhir - $1
@@ -92,6 +111,25 @@ router.post(
         transaksiList.push({ ...transaksi.rows[0], nama_barang: stok.nama_barang });
         stokList.push(updatedStok.rows[0]);
       }
+      if (!notaKosong(nota)) {
+        // Diskon keranjang dihitung dari harga setelah diskon per barang.
+        const nilai = transaksiList.map((t) => t.jumlah * Number(t.harga) - Number(t.potongan));
+        const subtotal = nilai.reduce((s, n) => s + n, 0);
+        const potongan = totalPotongan(nota, subtotal);
+        if (potongan > subtotal) throw new GalatNota("Diskon dan potongan melebihi total belanja");
+        await potongGratis(client, req.user!.id, nota.gratis);
+        const notaRes = await client.query(
+          `INSERT INTO kasir_nota (penjual_id, diskon_persen, potongan_harga, gratis, catatan)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [req.user!.id, nota.diskonPersen, nota.potonganHarga, JSON.stringify(nota.gratis), nota.catatan]
+        );
+        const bagian = bagiPotongan(nilai, potongan);
+        for (const [i, t] of transaksiList.entries()) {
+          t.nota_id = notaRes.rows[0].id;
+          t.potongan = Number(t.potongan) + bagian[i];
+          await client.query("UPDATE transaksi_kasir SET nota_id = $1, potongan = $2 WHERE id = $3", [t.nota_id, t.potongan, t.id]);
+        }
+      }
       await client.query("COMMIT");
       // Broadcast realtime: stok berkurang untuk semua yang memantau (kang lauk
       // sendiri, admin, pembeli yang membuka menu). emitTransaksi = feed admin.
@@ -100,11 +138,12 @@ router.post(
         penjualId: req.user!.id,
         penjualName: req.user!.name,
         items: transaksiList.map((t) => ({ nama_barang: t.nama_barang, jumlah: t.jumlah, harga: Number(t.harga) })),
-        total: transaksiList.reduce((s, t) => s + t.jumlah * Number(t.harga), 0),
+        total: transaksiList.reduce((s, t) => s + t.jumlah * Number(t.harga) - Number(t.potongan), 0),
       });
       res.status(201).json({ transaksi: transaksiList, stok: stokList });
     } catch (err) {
       await client.query("ROLLBACK");
+      if (err instanceof GalatNota) return res.status(400).json({ error: err.message });
       throw err;
     } finally {
       client.release();
@@ -141,13 +180,17 @@ router.delete(
         }
       }
       await client.query(
-        `UPDATE stok SET stok_terjual = GREATEST(stok_terjual - $1, 0), stok_akhir = stok_akhir + $1 WHERE id = $2`,
+        `UPDATE stok SET stok_terjual = GREATEST(stok_terjual - $1, 0),
+                         stok_akhir = stok_awal - GREATEST(stok_terjual - $1, 0) - stok_hadiah
+         WHERE id = $2`,
         [trx.jumlah, trx.stok_id]
       );
       await client.query("DELETE FROM transaksi_kasir WHERE id = $1", [trx.id]);
+      const pemilikNota = trx.nota_id ? await batalkanNotaKosong(client, trx.nota_id) : null;
       if (trx.kunci) await sesuaikanSetelahBatal(client, trx.kunci);
       await client.query("COMMIT");
       broadcastStok(trx.penjual_id);
+      if (pemilikNota && pemilikNota !== trx.penjual_id) broadcastStok(pemilikNota);
       res.json({ ok: true });
     } catch (err) {
       await client.query("ROLLBACK");
@@ -180,8 +223,9 @@ router.get(
     }
     const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
     const result = await pool.query(
-      `SELECT t.*, s.nama_barang
+      `SELECT t.*, s.nama_barang, n.diskon_persen, n.potongan_harga, n.gratis, n.catatan
        FROM transaksi_kasir t JOIN stok s ON s.id = t.stok_id
+       LEFT JOIN kasir_nota n ON n.id = t.nota_id
        ${where} ORDER BY t.waktu DESC LIMIT 200`,
       values
     );
@@ -202,7 +246,7 @@ router.get(
       `SELECT t.penjual_id,
               u.name AS penjual_nama,
               t.waktu,
-              COALESCE(SUM(t.jumlah * t.harga), 0)::numeric AS total,
+              COALESCE(SUM(t.jumlah * t.harga - t.potongan), 0)::numeric AS total,
               json_agg(json_build_object('nama_barang', s.nama_barang, 'jumlah', t.jumlah, 'harga', t.harga)
                        ORDER BY s.nama_barang) AS items
        FROM transaksi_kasir t
@@ -228,7 +272,7 @@ router.get(
     const result = await pool.query(
       `SELECT COUNT(*)::int AS transaksi,
               COALESCE(SUM(jumlah), 0)::int AS item_terjual,
-              COALESCE(SUM(jumlah * harga), 0)::numeric AS omzet
+              COALESCE(SUM(jumlah * harga - potongan), 0)::numeric AS omzet
        FROM transaksi_kasir WHERE penjual_id = $1 AND waktu::date = CURRENT_DATE`,
       [targetPenjual]
     );
@@ -249,10 +293,31 @@ router.get(
       `SELECT waktu::date::text AS tanggal,
               COUNT(*)::int AS transaksi,
               COALESCE(SUM(jumlah), 0)::int AS item_terjual,
-              COALESCE(SUM(jumlah * harga), 0)::numeric AS omzet
+              COALESCE(SUM(jumlah * harga - potongan), 0)::numeric AS omzet
        FROM transaksi_kasir WHERE penjual_id = $1
        GROUP BY waktu::date ORDER BY waktu::date DESC`,
       [targetPenjual]
+    );
+    res.json(result.rows);
+  })
+);
+
+// Admin: penjualan satu hari per site jaga dan kang lauk.
+router.get(
+  "/omzet-site",
+  requireAuth("admin"),
+  asyncHandler(async (req, res) => {
+    const tanggal = typeof req.query.tanggal === "string" && req.query.tanggal ? req.query.tanggal : null;
+    const result = await pool.query(
+      `SELECT t.site, u.name AS penjual_nama,
+              COUNT(DISTINCT t.waktu)::int AS transaksi,
+              SUM(t.jumlah)::int AS item_terjual,
+              SUM(t.jumlah * t.harga - t.potongan)::numeric AS omzet
+       FROM transaksi_kasir t JOIN users u ON u.id = t.penjual_id
+       WHERE t.waktu::date = COALESCE($1::date, CURRENT_DATE)
+       GROUP BY t.site, u.id, u.name
+       ORDER BY t.site NULLS LAST, omzet DESC`,
+      [tanggal]
     );
     res.json(result.rows);
   })
@@ -268,7 +333,7 @@ function intTakNegatif(v: unknown): number {
 // Simpan satu baris SO (upsert per stok). Satu barang = satu baris SO terkini.
 // Selisih = fisik - seharusnya, dengan seharusnya = sisa sistem (stok_akhir) +
 // penambahan - pengurangan (perubahan fisik yang belum tercatat sistem).
-async function simpanSo(
+export async function simpanSo(
   q: { query: (text: string, values: any[]) => Promise<{ rows: any[] }> },
   stok: { id: number; stok_akhir: number },
   fisik: number,
@@ -432,6 +497,8 @@ router.post(
     // Boleh pindah sebagian (mis. dari ×2 hanya 1). Default = seluruhnya.
     const moveQty = Number.isInteger(jumlah) && jumlah > 0 ? Math.min(jumlah, trx.jumlah) : trx.jumlah;
     const dari = trx.penjual_id;
+    // Potongan harga ikut terbagi sesuai jumlah yang dipindah.
+    const potonganPindah = Math.min(Math.round((Number(trx.potongan) * moveQty) / trx.jumlah), Number(trx.potongan));
 
     const client = await pool.connect();
     try {
@@ -449,24 +516,24 @@ router.post(
         refId = trx.id;
       } else {
         // Split: sisa tetap di asal, bagian yang dipindah jadi baris baru milik tujuan.
-        await client.query("UPDATE transaksi_kasir SET jumlah = jumlah - $1 WHERE id = $2", [moveQty, transaksi_id]);
+        await client.query("UPDATE transaksi_kasir SET jumlah = jumlah - $1, potongan = potongan - $3 WHERE id = $2", [moveQty, transaksi_id, potonganPindah]);
         // Bawa serta lokasi transaksi asal supaya bagian yang dipindah tetap muncul
         // sebagai titik penjualan di peta rute kang lauk tujuan (konsisten dengan
         // cabang pindah-penuh yang mempertahankan lat/lng). `kunci` ikut dibawa agar
         // stempel pembelinya tetap dihitung dari seluruh belanja.
         const ins = await client.query(
-          `INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, waktu, kunci)
+          `INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, waktu, kunci, potongan, nota_id, site, diskon_barang, catatan_barang)
            VALUES ($1, $2, $3, $4, $5, $6,
-             CASE WHEN $7::date IS NULL THEN $8::timestamptz ELSE ($7::date + $8::timestamptz::time) END, $9)
+             CASE WHEN $7::date IS NULL THEN $8::timestamptz ELSE ($7::date + $8::timestamptz::time) END, $9, $10, $11, $12, $13, $14)
            RETURNING id`,
-          [ke_penjual_id, trx.stok_id, moveQty, trx.harga, trx.lat ?? null, trx.lng ?? null, tgl, trx.waktu, trx.kunci]
+          [ke_penjual_id, trx.stok_id, moveQty, trx.harga, trx.lat ?? null, trx.lng ?? null, tgl, trx.waktu, trx.kunci, potonganPindah, trx.nota_id, trx.site, trx.diskon_barang, trx.catatan_barang]
         );
         refId = ins.rows[0].id;
       }
       await client.query(
         `INSERT INTO transfer_log (tipe, dari_penjual_id, ke_penjual_id, keterangan, jumlah, nilai, admin_id, ref_id, ref_tanggal)
          VALUES ('omzet', $1, $2, $3, $4, $5, $6, $7, COALESCE($8::date, $9::timestamptz::date))`,
-        [dari, ke_penjual_id, `${trx.nama_barang} ×${moveQty}`, moveQty, moveQty * Number(trx.harga), req.user!.id, refId, tgl, trx.waktu]
+        [dari, ke_penjual_id, `${trx.nama_barang} ×${moveQty}`, moveQty, moveQty * Number(trx.harga) - (moveQty >= trx.jumlah ? Number(trx.potongan) : potonganPindah), req.user!.id, refId, tgl, trx.waktu]
       );
       await client.query("COMMIT");
       res.json({ ok: true });

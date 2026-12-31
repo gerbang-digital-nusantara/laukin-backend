@@ -2,6 +2,7 @@ import { Router } from "express";
 import { pool } from "../db";
 import { requireAuth, AuthedRequest } from "../auth";
 import { asyncHandler } from "../asyncHandler";
+import { siteHariIni } from "../site";
 import { broadcastStok, emitBookingBaru, emitBookingUpdate, emitTransaksi } from "../realtime";
 import { sendPushToUsers, getAdminIds } from "../push";
 import { kunciBooking, stempelBooking } from "../loyalti";
@@ -161,6 +162,7 @@ router.post(
       );
       const curLat = locRes.rows[0]?.current_lat ?? null;
       const curLng = locRes.rows[0]?.current_lng ?? null;
+      const site = await siteHariIni(client, req.user!.id);
       const items = booking.items as OrderItem[];
       const trxList: Array<{ nama_barang: string; jumlah: number; harga: number }> = [];
       for (const it of items) {
@@ -182,8 +184,8 @@ router.post(
           [it.jumlah, it.stok_id]
         );
         await client.query(
-          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, kunci) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-          [req.user!.id, it.stok_id, it.jumlah, stok.harga, curLat, curLng, kunciBooking(booking.id)]
+          "INSERT INTO transaksi_kasir (penjual_id, stok_id, jumlah, harga, lat, lng, kunci, site) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+          [req.user!.id, it.stok_id, it.jumlah, stok.harga, curLat, curLng, kunciBooking(booking.id), site]
         );
         trxList.push({ nama_barang: stok.nama_barang, jumlah: it.jumlah, harga: Number(stok.harga) });
       }

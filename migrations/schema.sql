@@ -305,3 +305,46 @@ ALTER TABLE stock_opname ADD COLUMN IF NOT EXISTS sumber TEXT;
 -- terbesar = terbaru) lalu pasang indeks unik agar penyimpanan tabel bersifat upsert.
 DELETE FROM stock_opname so USING stock_opname so2 WHERE so.stok_id = so2.stok_id AND so.id < so2.id;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_opname_stok ON stock_opname (stok_id);
+
+-- ============================================================================
+-- TABEL STOK FLEKSIBEL. stok_awal tetap berarti TOTAL barang yang diterima, supaya
+-- stok_akhir = stok_awal - stok_terjual - stok_hadiah tetap berlaku di mana-mana.
+-- Rinciannya: stok awal di tabel = stok_awal - tambah + kurang.
+-- ============================================================================
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS kategori TEXT;
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS satuan TEXT NOT NULL DEFAULT 'Pcs';
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS sumber TEXT; -- diambil dari: Hub / kang lauk / site
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS tambah INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS kurang INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stok ADD COLUMN IF NOT EXISTS catatan TEXT;
+
+-- Kang lauk jaga di site mana pada tanggal tertentu. Diisi admin; dicap ke setiap
+-- transaksi saat dibuat, jadi pindah site di tengah hari tidak mengubah yang lama.
+CREATE TABLE IF NOT EXISTS penjual_site (
+  penjual_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tanggal DATE NOT NULL,
+  site TEXT NOT NULL,
+  PRIMARY KEY (penjual_id, tanggal)
+);
+ALTER TABLE transaksi_kasir ADD COLUMN IF NOT EXISTS site TEXT;
+
+-- Diskon, produk gratis, dan catatan untuk satu keranjang Kasir. Hanya dibuat bila
+-- ada isinya. gratis = [{nama, jumlah, stok_id}]; stok_id null = tidak memotong stok.
+CREATE TABLE IF NOT EXISTS kasir_nota (
+  id SERIAL PRIMARY KEY,
+  penjual_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  diskon_persen INTEGER NOT NULL DEFAULT 0,
+  potongan_harga NUMERIC(12, 2) NOT NULL DEFAULT 0,
+  gratis JSONB NOT NULL DEFAULT '[]',
+  catatan TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE transaksi_kasir ADD COLUMN IF NOT EXISTS nota_id INTEGER REFERENCES kasir_nota(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_transaksi_nota ON transaksi_kasir (nota_id) WHERE nota_id IS NOT NULL;
+-- Bagian diskon + potongan keranjang untuk baris ini (rupiah).
+-- Uang yang diterima = jumlah * harga - potongan.
+ALTER TABLE transaksi_kasir ADD COLUMN IF NOT EXISTS potongan NUMERIC(12, 2) NOT NULL DEFAULT 0;
+
+-- Diskon & catatan khusus satu barang di keranjang. Rupiahnya sudah termasuk di `potongan`.
+ALTER TABLE transaksi_kasir ADD COLUMN IF NOT EXISTS diskon_barang INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE transaksi_kasir ADD COLUMN IF NOT EXISTS catatan_barang TEXT;

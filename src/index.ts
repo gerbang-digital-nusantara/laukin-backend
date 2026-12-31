@@ -10,6 +10,7 @@ import { emitPenjualOffline, emitPenjualUpdate, kenaliSocket, setIo } from "./re
 
 import authRoutes from "./routes/auth";
 import stokRoutes from "./routes/stok";
+import tabelStokRoutes from "./routes/tabelStok";
 import kasirRoutes from "./routes/kasir";
 import ruteRoutes from "./routes/rute";
 import trackingRoutes from "./routes/tracking";
@@ -41,6 +42,7 @@ app.use(express.json({ limit: "5mb" }));
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 app.use("/auth", authRoutes);
+app.use("/stok", tabelStokRoutes);
 app.use("/stok", stokRoutes);
 app.use("/kasir", kasirRoutes);
 app.use("/rute", ruteRoutes);

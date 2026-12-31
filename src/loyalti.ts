@@ -166,6 +166,7 @@ export interface Barang {
   nama_barang: string;
   jumlah: number;
   harga: number;
+  potongan?: number; // diskon/potongan Kasir untuk baris ini
 }
 
 export interface Belanja {
@@ -179,7 +180,7 @@ const samakan = (s: string) => s.trim().toLowerCase();
 export function hitungBelanja(a: Aturan, barang: Barang[]): Belanja {
   const ikut = new Set(a.barang.map(samakan));
   const sah = ikut.size ? barang.filter((b) => ikut.has(samakan(b.nama_barang))) : barang;
-  const total = (l: Barang[]) => l.reduce((s, b) => s + b.jumlah * b.harga, 0);
+  const total = (l: Barang[]) => l.reduce((s, b) => s + b.jumlah * b.harga - (b.potongan ?? 0), 0);
   return { nominal: total(barang), nominalSah: total(sah), jumlahSah: sah.reduce((s, b) => s + b.jumlah, 0) };
 }
 
@@ -433,7 +434,7 @@ export async function barangTransaksi(
   saring: { penjualId?: number; kunciBaris?: boolean } = {}
 ): Promise<{ barang: Barang[]; penjualId: number; hariIni: boolean; umurJam: number } | null> {
   const r = await db.query(
-    `SELECT t.penjual_id, t.jumlah, t.harga, s.nama_barang,
+    `SELECT t.penjual_id, t.jumlah, t.harga, t.potongan, s.nama_barang,
             (t.waktu::date = CURRENT_DATE) AS hari_ini,
             (EXTRACT(EPOCH FROM now() - t.waktu) / 3600)::float8 AS umur_jam
      FROM transaksi_kasir t JOIN stok s ON s.id = t.stok_id
@@ -443,7 +444,7 @@ export async function barangTransaksi(
   );
   if (!r.rows.length) return null;
   return {
-    barang: r.rows.map((b) => ({ nama_barang: b.nama_barang, jumlah: b.jumlah, harga: Number(b.harga) })),
+    barang: r.rows.map((b) => ({ nama_barang: b.nama_barang, jumlah: b.jumlah, harga: Number(b.harga), potongan: Number(b.potongan) })),
     penjualId: r.rows[0].penjual_id,
     hariIni: r.rows[0].hari_ini,
     umurJam: r.rows[0].umur_jam,
